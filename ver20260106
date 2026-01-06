@@ -1,0 +1,596 @@
+'====================================================================================
+' モジュール名: DataCleaningModule
+' 概要: アクティブなワークシートのデータを整理・クリーニングするVBAコード
+' 修正版: 構文エラー（End Select不足）、変数名エラー（dataRow）を修正した完全版
+'====================================================================================
+
+Option Explicit
+
+' ------------------------------------------------------------------------------------
+' メインプロシージャ: データの整理と重複削除を実行
+' ------------------------------------------------------------------------------------
+Public Sub CleanAndOrganizeData()
+    Const TARGET_SHEET_NAME As String = "AppSheet用データ"
+    Const SORT_KEY_COLUMN As Long = 1
+    Const REMOVE_DUPLICATE_KEY_COLUMNS As String = "1,3,4,6,7,9,10"
+    
+    Dim ws As Worksheet
+    Dim dataRange As Range
+    Dim initialRowCount As Long
+    Dim afterDeleteRowCount As Long
+    Dim finalRowCount As Long
+    
+    Application.ScreenUpdating = False
+    Application.Calculation = xlCalculationManual
+    Application.EnableEvents = False
+    On Error GoTo ErrorHandler
+    
+    Debug.Print "========================================="
+    Debug.Print "データクリーニング処理開始: " & Now
+    Debug.Print "========================================="
+    
+    ' 1. 対象シートの取得
+    On Error Resume Next
+    Set ws = ThisWorkbook.Sheets(TARGET_SHEET_NAME)
+    On Error GoTo ErrorHandler
+    
+    If ws Is Nothing Then
+        MsgBox "指定されたシート名「" & TARGET_SHEET_NAME & "」が見つかりませんでした。", vbCritical, "エラー"
+        GoTo CleanUp
+    End If
+    
+    ' 2. データ範囲の特定
+    Set dataRange = FindUsedDataRange(ws)
+    If dataRange Is Nothing Then
+        MsgBox "処理するデータが見つかりませんでした。", vbCritical, "エラー"
+        GoTo CleanUp
+    End If
+    
+    initialRowCount = dataRange.Rows.Count - 1 ' ヘッダー行を除く
+    Debug.Print "初期データ行数: " & initialRowCount & "行"
+    Debug.Print ""
+
+    ' ========================================
+    ' 【フェーズ1】削除処理（最初に実行）
+    ' ========================================
+    Debug.Print "--- フェーズ1: 不要行の削除 ---"
+    Call FilterAndDeleteRows(ws, dataRange)
+    
+    ' 削除後のデータ範囲を再取得
+    Set dataRange = FindUsedDataRange(ws)
+    If dataRange Is Nothing Or dataRange.Rows.Count < 2 Then
+        MsgBox "データ削除後、処理対象データが残っていません。", vbInformation, "処理完了"
+        If Not ws Is Nothing Then
+            If ws.AutoFilterMode Then ws.AutoFilterMode = False
+            ws.Rows(1).AutoFilter
+        End If
+        GoTo CleanUp
+    End If
+    
+    afterDeleteRowCount = dataRange.Rows.Count - 1
+    Debug.Print ""
+    
+    ' ========================================
+    ' 【フェーズ2】データ上書き・正規化処理
+    ' ========================================
+    Debug.Print "--- フェーズ2: データ上書き・正規化 ---"
+    
+    Debug.Print "OverwriteSurveyType 開始"
+    Call OverwriteSurveyType(ws, dataRange)
+    
+    ' --- 分割された上書きロジックの呼び出し ---
+    Debug.Print "ApplyOverwrites_Moriewan 開始"
+    Call ApplyOverwrites_Moriewan(ws, dataRange)
+    
+    Debug.Print "ApplyOverwrites_AmiBukuro 開始"
+    Call ApplyOverwrites_AmiBukuro(ws, dataRange)
+    ' ------------------------------------------
+    
+    Debug.Print "NormalizeSiteId 開始"
+    Call NormalizeSiteId(ws, dataRange)
+    Debug.Print ""
+
+    ' ========================================
+    ' 【フェーズ3】整形処理
+    ' ========================================
+    Debug.Print "--- フェーズ3: 整形処理 ---"
+    
+    Debug.Print "ExtractSampleNoFromSiteId 開始"
+    Call ExtractSampleNoFromSiteId(ws, dataRange)
+
+    Debug.Print "NormalizeSampleNo 開始"
+    Call NormalizeSampleNo(ws, dataRange)
+    Debug.Print ""
+
+    ' ========================================
+    ' 【フェーズ4】ソート・重複削除
+    ' ========================================
+    Debug.Print "--- フェーズ4: ソート・重複削除 ---"
+    
+    Debug.Print "SortData 開始"
+    Call SortData(ws, dataRange, SORT_KEY_COLUMN)
+    
+    Set dataRange = FindUsedDataRange(ws)
+    If dataRange Is Nothing Or dataRange.Rows.Count < 2 Then
+        Debug.Print "エラー: ソート後のdataRange再取得に失敗"
+        GoTo CleanUp
+    End If
+
+    Debug.Print "RemoveDuplicatesData 開始"
+    Call RemoveDuplicatesData(ws, dataRange, REMOVE_DUPLICATE_KEY_COLUMNS)
+    
+    Set dataRange = FindUsedDataRange(ws)
+    If dataRange Is Nothing Or dataRange.Rows.Count < 2 Then
+        Debug.Print "エラー: 重複削除後のdataRange再取得に失敗"
+        GoTo CleanUp
+    End If
+    Debug.Print ""
+    
+    Debug.Print "SetAutoFilter 開始"
+    Call SetAutoFilter(ws, dataRange)
+
+    finalRowCount = dataRange.Rows.Count - 1
+    
+    Debug.Print ""
+    Debug.Print "========================================="
+    Debug.Print "【処理完了サマリー】"
+    Debug.Print "初期データ: " & initialRowCount & "行"
+    Debug.Print "削除後: " & afterDeleteRowCount & "行"
+    Debug.Print "最終データ: " & finalRowCount & "行"
+    Debug.Print "処理完了: " & Now
+    Debug.Print "========================================="
+    
+    MsgBox "データの整理が完了しました。" & vbCrLf & vbCrLf & _
+           "初期データ: " & initialRowCount & "行" & vbCrLf & _
+           "最終データ: " & finalRowCount & "行", vbInformation, "処理完了"
+    
+    GoTo CleanUp
+
+ErrorHandler:
+    MsgBox "エラーが発生しました: " & Err.Description & vbCrLf & _
+           "エラー番号: " & Err.Number, vbCritical, "エラー"
+
+CleanUp:
+    Application.ScreenUpdating = True
+    Application.Calculation = xlCalculationAutomatic
+    Application.EnableEvents = True
+    Set ws = Nothing
+    Set dataRange = Nothing
+End Sub
+
+' ------------------------------------------------------------------------------------
+' サブプロシージャ: 「湾全域資源調査」専用の上書きルール
+' ------------------------------------------------------------------------------------
+Private Sub ApplyOverwrites_Moriewan(ByVal ws As Worksheet, ByVal dataRange As Range)
+    Const DATE_COLUMN As Long = 1
+    Const SURVEY_TYPE_COLUMN As Long = 2
+    Const SITE_ID_COLUMN As Long = 3
+    Const SAMPLE_NO_COLUMN As Long = 4
+    Const TARGET_SURVEY As String = "湾全域資源調査"
+    Const PREFIX As String = "moriewan"
+    
+    Dim targetDate20200520 As Date: targetDate20200520 = dateValue("2020/5/20")
+    Dim i As Long
+    Dim currentSurvey As String
+    Dim currentDate As Variant
+    Dim currentSampleNo As String
+    Dim currentSiteId As String
+    Dim overwriteCount As Long
+
+    If dataRange Is Nothing Then Exit Sub
+    
+    For i = 2 To dataRange.Rows.Count + dataRange.Row - 1
+        currentSurvey = Trim(CStr(ws.Cells(i, SURVEY_TYPE_COLUMN).Value))
+        
+        ' 調査種別が「湾全域資源調査」でなければスキップ
+        If currentSurvey <> TARGET_SURVEY Then GoTo NextRow
+        
+        currentDate = ws.Cells(i, DATE_COLUMN).Value
+        currentSampleNo = Trim(CStr(ws.Cells(i, SAMPLE_NO_COLUMN).Value))
+        currentSiteId = Trim(CStr(ws.Cells(i, SITE_ID_COLUMN).Value))
+        
+        ' 1. site_idへのプレフィックス付与ロジック
+        If Left(currentSiteId, 1) = "-" And IsNumeric(Mid(currentSiteId, 2)) Then
+            ws.Cells(i, SITE_ID_COLUMN).Value = PREFIX & currentSiteId
+            overwriteCount = overwriteCount + 1
+        End If
+        
+        ' 2. 日付に基づく個別ルール
+        If IsDate(currentDate) Then
+            If CDate(currentDate) = targetDate20200520 Then
+                If currentSampleNo = "12" Then ws.Cells(i, SAMPLE_NO_COLUMN).Value = 5: overwriteCount = overwriteCount + 1
+                If currentSampleNo = "32" Then ws.Cells(i, SAMPLE_NO_COLUMN).Value = 6: overwriteCount = overwriteCount + 1
+            End If
+        End If
+        
+NextRow:
+    Next i
+    Debug.Print "湾全域資源調査: " & overwriteCount & "箇所の修正を適用"
+End Sub
+
+' ------------------------------------------------------------------------------------
+' サブプロシージャ: 「網袋」専用の上書きルール
+' ------------------------------------------------------------------------------------
+Private Sub ApplyOverwrites_AmiBukuro(ByVal ws As Worksheet, ByVal dataRange As Range)
+    Const DATE_COLUMN As Long = 1
+    Const SURVEY_TYPE_COLUMN As Long = 2
+    Const SITE_ID_COLUMN As Long = 3
+    Const SAMPLE_NO_COLUMN As Long = 4
+    Const NOTES_COLUMN As Long = 11
+    Const TARGET_SURVEY As String = "網袋"
+    
+    Dim simpleDateRules As Object
+    Set simpleDateRules = CreateObject("Scripting.Dictionary")
+    simpleDateRules.Add dateValue("2017/7/21"), "naya-set2015"
+    simpleDateRules.Add dateValue("2017/7/24"), "suimon-set2015"
+    simpleDateRules.Add dateValue("2017/8/21"), "naya-set2015"
+    simpleDateRules.Add dateValue("2017/8/23"), "suimon-set2015"
+    simpleDateRules.Add dateValue("2017/9/5"), "famima-set2015"
+
+    ' 日付定数
+    Dim d2018_08_21 As Date: d2018_08_21 = dateValue("2018/8/21")
+    Dim d2018_10_11 As Date: d2018_10_11 = dateValue("2018/10/11")
+    Dim d2019_08_05 As Date: d2019_08_05 = dateValue("2019/8/5")
+    Dim d2019_08_27 As Date: d2019_08_27 = dateValue("2019/8/27")
+    Dim d2020_08_19 As Date: d2020_08_19 = dateValue("2020/8/19")
+    Dim d2020_11_24 As Date: d2020_11_24 = dateValue("2020/11/24")
+    Dim d2020_11_25 As Date: d2020_11_25 = dateValue("2020/11/25")
+    Dim d2021_10_10 As Date: d2021_10_10 = dateValue("2021/10/10")
+    Dim d2021_10_21 As Date: d2021_10_21 = dateValue("2021/10/21")
+    Dim d2022_09_12 As Date: d2022_09_12 = dateValue("2022/9/12")
+    Dim d2022_10_02 As Date: d2022_10_02 = dateValue("2022/10/2")
+    Dim d2022_10_07 As Date: d2022_10_07 = dateValue("2022/10/7")
+    Dim d2022_10_25 As Date: d2022_10_25 = dateValue("2022/10/25")
+    Dim d2023_10_12 As Date: d2023_10_12 = dateValue("2023/10/12")
+    Dim d2023_10_13 As Date: d2023_10_13 = dateValue("2023/10/13")
+    Dim d2024_10_15 As Date: d2024_10_15 = dateValue("2024/10/15")
+    
+    Dim i As Long
+    Dim currentDate As Variant
+    Dim siteIdCell As Range, sampleNoCell As Range, notesCell As Range
+    Dim currentSiteId As String, currentSampleNo As String
+    Dim overwriteCount As Long, tempVal As String
+    
+    If dataRange Is Nothing Then Exit Sub
+    
+    For i = 2 To dataRange.Rows.Count + dataRange.Row - 1
+        ' 調査種別が「網袋」でなければスキップ
+        If Trim(CStr(ws.Cells(i, SURVEY_TYPE_COLUMN).Value)) <> TARGET_SURVEY Then GoTo NextRow
+        
+        Set siteIdCell = ws.Cells(i, SITE_ID_COLUMN)
+        Set sampleNoCell = ws.Cells(i, SAMPLE_NO_COLUMN)
+        Set notesCell = ws.Cells(i, NOTES_COLUMN)
+        currentSiteId = Trim(CStr(siteIdCell.Value))
+        currentSampleNo = Trim(CStr(sampleNoCell.Value))
+        currentDate = ws.Cells(i, DATE_COLUMN).Value
+        
+        ' --------------------------------------------------------
+        ' 1. 表記揺らぎ修正 (naya シリーズ)
+        ' --------------------------------------------------------
+        If InStr(1, currentSiteId, "naya-2015年設置", vbTextCompare) > 0 Or InStr(1, currentSiteId, "納屋-2015年設置", vbTextCompare) > 0 Then
+            siteIdCell.Value = "naya-set2015": overwriteCount = overwriteCount + 1
+        ElseIf InStr(1, currentSiteId, "naya-2018年設置", vbTextCompare) > 0 Or InStr(1, currentSiteId, "納屋-2018年設置", vbTextCompare) > 0 Then
+            siteIdCell.Value = "naya-set2018"
+            Select Case currentSampleNo: Case "11": sampleNoCell.Value = 1: Case "12": sampleNoCell.Value = 2: Case "13": sampleNoCell.Value = 3: End Select
+            overwriteCount = overwriteCount + 1
+        ElseIf InStr(1, currentSiteId, "naya-2019年設置", vbTextCompare) > 0 Or InStr(1, currentSiteId, "納屋-2019年設置", vbTextCompare) > 0 Then
+            siteIdCell.Value = "naya-set2019"
+            Select Case currentSampleNo: Case "21": sampleNoCell.Value = 1: Case "22": sampleNoCell.Value = 2: Case "23": sampleNoCell.Value = 3: Case "24": sampleNoCell.Value = 4: Case "25": sampleNoCell.Value = 5: End Select
+            overwriteCount = overwriteCount + 1
+        ElseIf InStr(1, currentSiteId, "naya-2020年設置", vbTextCompare) > 0 Or InStr(1, currentSiteId, "納屋-2020年設置", vbTextCompare) > 0 Then
+            siteIdCell.Value = "naya-set2020": overwriteCount = overwriteCount + 1
+        End If
+        
+        ' --------------------------------------------------------
+        ' 2. 日付に基づく個別ルール
+        ' --------------------------------------------------------
+        If Not IsDate(currentDate) Then GoTo NextRow
+        
+        If simpleDateRules.Exists(CDate(currentDate)) Then
+            siteIdCell.Value = simpleDateRules.Item(CDate(currentDate)): overwriteCount = overwriteCount + 1: GoTo NextRow
+        End If
+        
+        Select Case CDate(currentDate)
+            Case d2018_08_21
+                If currentSiteId Like "*nadate-1*" Or currentSiteId Like "*灘手-1*" Or currentSiteId Like "*nadate-3*" Or currentSiteId Like "*灘手-3*" Then
+                    siteIdCell.Value = "ozi-set2015": overwriteCount = overwriteCount + 1
+                ElseIf currentSiteId Like "*naya-1*" Or currentSiteId Like "*納屋-1*" Then
+                    siteIdCell.Value = "naya-set2015": overwriteCount = overwriteCount + 1
+                End If
+            Case d2018_10_11
+                If InStr(1, currentSiteId, "魚市魚座", vbTextCompare) > 0 Then siteIdCell.Value = "matsunari-set2015": overwriteCount = overwriteCount + 1
+                If InStr(1, currentSiteId, "水門", vbTextCompare) > 0 Then siteIdCell.Value = "suimon-set2015": overwriteCount = overwriteCount + 1
+            Case d2019_08_05
+                If currentSiteId Like "*nadate-1*" Or currentSiteId Like "*灘手-1*" Then siteIdCell.Value = "ozi-set2018": overwriteCount = overwriteCount + 1
+                If currentSiteId Like "*nadate-2*" Or currentSiteId Like "*灘手-2*" Then siteIdCell.Value = "ozi-set2015": If currentSampleNo = "3" Then sampleNoCell.Value = 2: overwriteCount = overwriteCount + 1
+                If currentSiteId Like "*nadate-3*" Or currentSiteId Like "*灘手-3*" Then siteIdCell.Value = "ozi-set2015": overwriteCount = overwriteCount + 1
+                If currentSiteId Like "*nadate-4*" Or currentSiteId Like "*灘手-4*" Then siteIdCell.Value = "matsunari-set2015": If currentSampleNo = "3" Then sampleNoCell.Value = 1: overwriteCount = overwriteCount + 1
+                If currentSiteId Like "*nadate-5*" Or currentSiteId Like "*灘手-5*" Then siteIdCell.Value = "tekkousyo-set2015": overwriteCount = overwriteCount + 1
+            Case d2019_08_27
+                If currentSiteId Like "*住吉浜*" Then siteIdCell.Value = "sumiyoshi-set2018": overwriteCount = overwriteCount + 1
+                If currentSiteId Like "*鉄工所*" Then siteIdCell.Value = "tekkousyo-set2015": overwriteCount = overwriteCount + 1
+                If currentSiteId Like "*魚市魚座2*" Then siteIdCell.Value = "matsunari-set2015": overwriteCount = overwriteCount + 1
+                If currentSiteId Like "*魚市魚座（石原）*" Then
+                    siteIdCell.Value = "matsunari-set2015"
+                    Select Case currentSampleNo: Case "1": sampleNoCell.Value = 4: Case "2": sampleNoCell.Value = 5: Case "3": sampleNoCell.Value = 6: End Select
+                    overwriteCount = overwriteCount + 1
+                End If
+            Case d2020_08_19
+                If InStr(currentSiteId, "王子") > 0 Then
+                    siteIdCell.Value = Replace(Replace(Replace(Replace(currentSiteId, "王子-2015年設置", "ozi-set2015"), "王子-2018年設置", "ozi-set2018"), "王子-2019年設置放流", "ozi-set2019"), "王子-2019年設置", "ozi-set2019")
+                    If InStr(currentSiteId, "放流") > 0 Then notesCell.Value = "放流"
+                End If
+                If InStr(currentSiteId, "魚市魚座") > 0 Then
+                    siteIdCell.Value = Replace(Replace(Replace(Replace(currentSiteId, "魚市魚座-2015年設置", "matsunari-set2015"), "魚市魚座-2018年設置", "matsunari-set2018"), "魚市魚座-2019年設置放流", "matsunari-set2019"), "魚市魚座-2019年設置", "matsunari-set2019")
+                    If InStr(currentSiteId, "放流") > 0 Then notesCell.Value = "放流"
+                End If
+                If InStr(currentSiteId, "鉄工所") > 0 Then
+                    siteIdCell.Value = Replace(Replace(currentSiteId, "鉄工所-2019年設置放流", "tekkousyo-set2019"), "鉄工所-2019年設置", "tekkousyo-set2019")
+                    If InStr(currentSiteId, "放流") > 0 Then notesCell.Value = "放流"
+                End If
+                Select Case currentSampleNo
+                    Case "121", "201", "311": sampleNoCell.Value = 4
+                    Case "122", "202", "312": sampleNoCell.Value = 5
+                    Case "123", "203", "313": sampleNoCell.Value = 6
+                    Case Else: If Len(currentSampleNo) = 3 And IsNumeric(currentSampleNo) Then sampleNoCell.Value = Right(currentSampleNo, 1)
+                End Select
+                overwriteCount = overwriteCount + 1
+            Case d2020_11_24
+                If InStr(1, currentSiteId, "鉄工所-2019年設置放流", vbTextCompare) > 0 Then
+                    siteIdCell.Value = "tekkousyo-set2019": notesCell.Value = "放流": overwriteCount = overwriteCount + 1
+                End If
+                If Len(currentSampleNo) = 2 And IsNumeric(currentSampleNo) Then sampleNoCell.Value = Right(currentSampleNo, 1)
+            Case d2020_11_25, d2021_10_21
+                If InStr(currentSiteId, "王子") > 0 Then
+                    siteIdCell.Value = Replace(Replace(Replace(Replace(currentSiteId, "王子-2015年設置", "ozi-set2015"), "王子-2018年設置", "ozi-set2018"), "王子-2019年設置放流", "ozi-set2019"), "王子-2019年設置", "ozi-set2019")
+                    If InStr(currentSiteId, "放流") > 0 Then notesCell.Value = "放流"
+                End If
+                If InStr(currentSiteId, "魚市魚座") > 0 Then
+                    siteIdCell.Value = Replace(Replace(Replace(Replace(currentSiteId, "魚市魚座-2015年設置", "matsunari-set2015"), "魚市魚座-2018年設置", "matsunari-set2018"), "魚市魚座-2019年設置放流", "matsunari-set2019"), "魚市魚座-2019年設置", "matsunari-set2019")
+                    If InStr(currentSiteId, "放流") > 0 Then notesCell.Value = "放流"
+                End If
+                If InStr(currentSiteId, "鉄工所") > 0 Then
+                    siteIdCell.Value = Replace(Replace(Replace(Replace(Replace(currentSiteId, "鉄工所-2015年設置", "tekkousyo-set2015"), "鉄工所-2018年設置", "tekkousyo-set2018"), "鉄工所-2019年設置放流", "tekkousyo-set2019"), "鉄工所-2019年設置", "tekkousyo-set2019"), "鉄工所-2020年設置", "tekkousyo-set2020")
+                    If InStr(currentSiteId, "放流") > 0 Then notesCell.Value = "放流"
+                End If
+                If Len(currentSampleNo) = 2 And IsNumeric(currentSampleNo) Then sampleNoCell.Value = Right(currentSampleNo, 1): overwriteCount = overwriteCount + 1
+            Case d2021_10_10
+                If InStr(currentSiteId, "王子") > 0 Then
+                    siteIdCell.Value = Replace(Replace(Replace(Replace(Replace(Replace(currentSiteId, "王子-2015年設置", "ozi-set2015"), "王子-2018年設置", "ozi-set2018"), "王子-2019年設置放流", "ozi-set2019"), "王子-2019年設置", "ozi-set2019"), "王子-2020年設置放流", "ozi-set2020"), "王子-2020年設置", "ozi-set2020")
+                    If InStr(currentSiteId, "放流") > 0 Then notesCell.Value = "放流"
+                    overwriteCount = overwriteCount + 1
+                End If
+            Case d2022_09_12
+                If currentSiteId Like "*H27*" Then siteIdCell.Value = "ozi-set2015": overwriteCount = overwriteCount + 1
+                If currentSiteId Like "*H30*" Then siteIdCell.Value = "ozi-set2018": overwriteCount = overwriteCount + 1
+                If currentSiteId Like "*R1*" Then siteIdCell.Value = "ozi-set2019": overwriteCount = overwriteCount + 1
+                If currentSiteId Like "*R2*" Then siteIdCell.Value = "ozi-set2020": overwriteCount = overwriteCount + 1
+                If InStr(currentSampleNo, "無放流") > 0 Then sampleNoCell.Value = Trim(Replace(currentSampleNo, "無放流", ""))
+                If InStr(currentSampleNo, "放流") > 0 Then sampleNoCell.Value = Trim(Replace(currentSampleNo, "放流", "")): notesCell.Value = "放流"
+            Case d2022_10_02, d2022_10_07
+                If currentSiteId Like "*H27*" Then siteIdCell.Value = IIf(CDate(currentDate) = d2022_10_02, "tekkousyo-set2015", "matsunari-set2015"): overwriteCount = overwriteCount + 1
+                If currentSiteId Like "*H30*" Then siteIdCell.Value = IIf(CDate(currentDate) = d2022_10_02, "", "matsunari-set2018"): overwriteCount = overwriteCount + 1
+                If currentSiteId Like "*R1*" Then siteIdCell.Value = IIf(CDate(currentDate) = d2022_10_02, "tekkousyo-set2019", "matsunari-set2019"): overwriteCount = overwriteCount + 1
+                If currentSiteId Like "*R2*" And CDate(currentDate) = d2022_10_02 Then siteIdCell.Value = "tekkousyo-set2020": overwriteCount = overwriteCount + 1
+                If InStr(currentSampleNo, "無放流") > 0 Then
+                    sampleNoCell.Value = Trim(Replace(currentSampleNo, "無放流", ""))
+                ElseIf InStr(currentSampleNo, "放流") > 0 Then
+                    tempVal = Trim(Replace(currentSampleNo, "放流", ""))
+                    If IsNumeric(tempVal) Then sampleNoCell.Value = CLng(tempVal) + 3 Else sampleNoCell.Value = tempVal
+                End If
+            Case d2022_10_25, d2023_10_13
+                If currentSiteId Like "*H27*" Then siteIdCell.Value = "naya-set2015": overwriteCount = overwriteCount + 1
+                If currentSiteId Like "*H30*" Then siteIdCell.Value = "naya-set2018": overwriteCount = overwriteCount + 1
+                If currentSiteId Like "*R1*" Then siteIdCell.Value = "naya-set2019": overwriteCount = overwriteCount + 1
+                If currentSiteId Like "*R2*" Then siteIdCell.Value = "naya-set2020": overwriteCount = overwriteCount + 1
+            Case d2023_10_12
+                If currentSiteId Like "*王H27*" Then siteIdCell.Value = "ozi-set2015": overwriteCount = overwriteCount + 1
+                If currentSiteId Like "*王H30*" Then siteIdCell.Value = "ozi-set2018": overwriteCount = overwriteCount + 1
+                If currentSiteId Like "*王R1*" Then siteIdCell.Value = "ozi-set2019": overwriteCount = overwriteCount + 1
+                If currentSiteId Like "*王R2*" Then siteIdCell.Value = "ozi-set2020": overwriteCount = overwriteCount + 1
+                If currentSiteId Like "*鉄H27*" Then siteIdCell.Value = "tekkousyo-set2015": overwriteCount = overwriteCount + 1
+                If currentSiteId Like "*鉄R1*" Then siteIdCell.Value = "tekkousyo-set2019": overwriteCount = overwriteCount + 1
+                If currentSiteId Like "*鉄R2*" Then siteIdCell.Value = "tekkousyo-set2020": overwriteCount = overwriteCount + 1
+            Case d2024_10_15
+                If currentSiteId Like "*王H27*" Then siteIdCell.Value = "ozi-set2015": overwriteCount = overwriteCount + 1
+                If currentSiteId Like "*王H30*" Then siteIdCell.Value = "ozi-set2018": overwriteCount = overwriteCount + 1
+                If currentSiteId Like "*王R1*" Then siteIdCell.Value = "ozi-set2019": overwriteCount = overwriteCount + 1
+                If currentSiteId Like "*王R2*" Then siteIdCell.Value = "ozi-set2020": overwriteCount = overwriteCount + 1
+                If currentSiteId Like "*naya-R1*" Or currentSiteId Like "*納屋-R1*" Then
+                    siteIdCell.Value = "naya-set2019": overwriteCount = overwriteCount + 1
+                ElseIf currentSiteId Like "*naya-1*" Or currentSiteId Like "*納屋-1*" Then
+                    siteIdCell.Value = "naya-set2019": sampleNoCell.Value = 1: overwriteCount = overwriteCount + 1
+                ElseIf currentSiteId Like "*naya-2*" Or currentSiteId Like "*納屋-2*" Then
+                    siteIdCell.Value = "naya-set2019": sampleNoCell.Value = 2: overwriteCount = overwriteCount + 1
+                ElseIf currentSiteId Like "*naya-4*" Or currentSiteId Like "*納屋-4*" Then
+                    siteIdCell.Value = "naya-set2019": sampleNoCell.Value = 4: overwriteCount = overwriteCount + 1
+                ElseIf currentSiteId Like "*naya-5*" Or currentSiteId Like "*納屋-5*" Then
+                    siteIdCell.Value = "naya-set2019": sampleNoCell.Value = 5: overwriteCount = overwriteCount + 1
+                ElseIf currentSiteId Like "*naya-6*" Or currentSiteId Like "*納屋-6*" Then
+                    siteIdCell.Value = "naya-set2019": sampleNoCell.Value = 6: overwriteCount = overwriteCount + 1
+                End If
+        End Select
+
+NextRow:
+    Next i
+    Debug.Print "網袋: " & overwriteCount & "箇所の修正を適用"
+    Set simpleDateRules = Nothing
+End Sub
+
+' ------------------------------------------------------------------------------------
+' 関数: データの使用範囲を特定する
+' ------------------------------------------------------------------------------------
+Private Function FindUsedDataRange(ByVal ws As Worksheet) As Range
+    Dim lastRow As Long, lastCol As Long
+    If ws Is Nothing Then Set FindUsedDataRange = Nothing: Exit Function
+    On Error Resume Next
+    lastRow = ws.Cells.Find(What:="*", After:=ws.Cells(1, 1), LookIn:=xlValues, LookAt:=xlPart, SearchOrder:=xlByRows, SearchDirection:=xlPrevious).Row
+    lastCol = ws.Cells.Find(What:="*", After:=ws.Cells(1, 1), LookIn:=xlValues, LookAt:=xlPart, SearchOrder:=xlByColumns, SearchDirection:=xlPrevious).Column
+    On Error GoTo 0
+    If lastRow < 1 Or lastCol < 1 Then Set FindUsedDataRange = Nothing: Exit Function
+    Set FindUsedDataRange = ws.Range(ws.Cells(1, 1), ws.Cells(lastRow, lastCol))
+End Function
+
+' ------------------------------------------------------------------------------------
+' サブプロシージャ: 特定キーワードを含む行を削除
+' ------------------------------------------------------------------------------------
+Private Sub FilterAndDeleteRows(ByVal ws As Worksheet, ByRef dataRange As Range)
+    Const SURVEY_TYPE_COLUMN As Long = 2
+    Const SITE_ID_COLUMN As Long = 3
+    Dim deleteKeywords_SurveyType As Variant, deleteKeywords_SiteId As Variant
+    Dim lastRow As Long, lastCol As Long, tempCol As Long, i As Long
+    Dim keyword As Variant, visibleRange As Range, cellValue As String
+    
+    If dataRange Is Nothing Or ws Is Nothing Then Exit Sub
+    deleteKeywords_SurveyType = Array("オカプシー", "かぐや式", "カゴ中間育成", "ハマグリ試験", "囲網", "間引き", "試験網", "垂下式", "浅海人工種苗", "稚貝", "竹囲い", "中間育成", "魚市魚座", "ケアシェル", "回収・移植")
+    deleteKeywords_SiteId = Array("T2", "新設予定", "潮干狩り", "放流前")
+    
+    lastRow = dataRange.Rows.Count + dataRange.Row - 1
+    lastCol = dataRange.Columns.Count + dataRange.Column - 1
+    tempCol = lastCol + 1
+    ws.Cells(1, tempCol).Value = "DEL_MARK"
+    
+    For i = 2 To lastRow
+        cellValue = CStr(ws.Cells(i, SURVEY_TYPE_COLUMN).Value)
+        For Each keyword In deleteKeywords_SurveyType
+            If InStr(1, cellValue, CStr(keyword), vbTextCompare) > 0 Then ws.Cells(i, tempCol).Value = "X": GoTo NextI
+        Next keyword
+        cellValue = CStr(ws.Cells(i, SITE_ID_COLUMN).Value)
+        For Each keyword In deleteKeywords_SiteId
+            If InStr(1, cellValue, CStr(keyword), vbTextCompare) > 0 Then ws.Cells(i, tempCol).Value = "X": GoTo NextI
+        Next keyword
+NextI:
+    Next i
+    
+    If ws.AutoFilterMode Then ws.AutoFilterMode = False
+    ws.Range(ws.Cells(1, 1), ws.Cells(lastRow, tempCol)).AutoFilter Field:=tempCol, Criteria1:="X"
+    On Error Resume Next
+    Set visibleRange = ws.Range(ws.Cells(2, 1), ws.Cells(lastRow, 1)).SpecialCells(xlCellTypeVisible)
+    On Error GoTo 0
+    If Not visibleRange Is Nothing Then visibleRange.EntireRow.Delete Shift:=xlUp
+    If ws.AutoFilterMode Then ws.AutoFilterMode = False
+    ws.Columns(tempCol).Delete Shift:=xlToLeft
+    Set dataRange = FindUsedDataRange(ws)
+End Sub
+
+' ------------------------------------------------------------------------------------
+' サブプロシージャ: survey_typeの上書き
+' ------------------------------------------------------------------------------------
+Private Sub OverwriteSurveyType(ByVal ws As Worksheet, ByVal dataRange As Range)
+    Const SURVEY_TYPE_COLUMN As Long = 2
+    Dim overwriteMappings As Object
+    Set overwriteMappings = CreateObject("Scripting.Dictionary")
+    overwriteMappings.Add "被覆網", "被覆網"
+    overwriteMappings.Add "資源", "湾全域資源調査"
+    overwriteMappings.Add "網袋", "網袋"
+    Dim cell As Range, searchKeyword As Variant
+    If dataRange Is Nothing Or dataRange.Rows.Count < 2 Then Exit Sub
+    For Each cell In dataRange.Offset(1, SURVEY_TYPE_COLUMN - 1).Resize(dataRange.Rows.Count - 1, 1).Cells
+        For Each searchKeyword In overwriteMappings.Keys()
+            If InStr(1, CStr(cell.Value), CStr(searchKeyword), vbTextCompare) > 0 Then
+                cell.Value = overwriteMappings.Item(searchKeyword)
+                Exit For
+            End If
+        Next searchKeyword
+    Next cell
+End Sub
+
+' ------------------------------------------------------------------------------------
+' サブプロシージャ: site_idの正規化
+' ------------------------------------------------------------------------------------
+Private Sub NormalizeSiteId(ByVal ws As Worksheet, ByVal dataRange As Range)
+    Const SITE_ID_COLUMN As Long = 3
+    Dim replacementMappings As Object
+    Set replacementMappings = CreateObject("Scripting.Dictionary")
+    replacementMappings.Add "灘手", "nadate": replacementMappings.Add "納屋", "naya": replacementMappings.Add "守江湾", "moriewan"
+    Dim cell As Range, cellValue As String, searchKeyword As Variant
+    If dataRange Is Nothing Or dataRange.Rows.Count < 2 Then Exit Sub
+    Dim targetRange As Range: Set targetRange = dataRange.Offset(1, SITE_ID_COLUMN - 1).Resize(dataRange.Rows.Count - 1, 1)
+    For Each cell In targetRange.Cells
+        cellValue = CStr(cell.Value)
+        If InStr(1, cellValue, "対照", vbTextCompare) > 0 And InStr(1, cellValue, "対照区", vbTextCompare) = 0 Then
+            cell.Value = Replace(cellValue, "対照", "対照区", 1, -1, vbTextCompare)
+        End If
+        For Each searchKeyword In replacementMappings.Keys()
+            If InStr(1, CStr(cell.Value), CStr(searchKeyword), vbTextCompare) > 0 Then
+                cell.Value = Replace(CStr(cell.Value), CStr(searchKeyword), CStr(replacementMappings.Item(searchKeyword)), 1, -1, vbTextCompare)
+            End If
+        Next searchKeyword
+    Next cell
+End Sub
+
+' ------------------------------------------------------------------------------------
+' サブプロシージャ: site_idの枝番をsample_noに分離
+' ------------------------------------------------------------------------------------
+Private Sub ExtractSampleNoFromSiteId(ByVal ws As Worksheet, ByVal dataRange As Range)
+    Const SITE_ID_COLUMN As Long = 3: Const SAMPLE_NO_COLUMN As Long = 4
+    Dim cell As Range, originalSiteId As String, lastHyphenPos As Long
+    If dataRange Is Nothing Or dataRange.Rows.Count < 2 Then Exit Sub
+    For Each cell In dataRange.Offset(1, SITE_ID_COLUMN - 1).Resize(dataRange.Rows.Count - 1, 1).Cells
+        originalSiteId = CStr(cell.Value)
+        If Len(originalSiteId) - Len(Replace(originalSiteId, "-", "", 1, -1, vbTextCompare)) >= 2 Then
+            lastHyphenPos = InStrRev(originalSiteId, "-")
+            If Mid(originalSiteId, lastHyphenPos + 1) <> "" Then
+                ws.Cells(cell.Row, SAMPLE_NO_COLUMN).Value = Mid(originalSiteId, lastHyphenPos + 1)
+                cell.Value = Left(originalSiteId, lastHyphenPos - 1)
+            End If
+        End If
+    Next cell
+End Sub
+
+' ------------------------------------------------------------------------------------
+' サブプロシージャ: sample_noの正規化
+' ------------------------------------------------------------------------------------
+Private Sub NormalizeSampleNo(ByVal ws As Worksheet, ByVal dataRange As Range)
+    Const SAMPLE_NO_COLUMN As Long = 4
+    Dim circleMappings As Object: Set circleMappings = CreateObject("Scripting.Dictionary")
+    circleMappings.Add "①", 1: circleMappings.Add "②", 2: circleMappings.Add "③", 3: circleMappings.Add "④", 4: circleMappings.Add "⑤", 5: circleMappings.Add "⑥", 6
+    Dim cell As Range, cellValue As Variant
+    If dataRange Is Nothing Or dataRange.Rows.Count < 2 Then Exit Sub
+    For Each cell In dataRange.Offset(1, SAMPLE_NO_COLUMN - 1).Resize(dataRange.Rows.Count - 1, 1).Cells
+        cellValue = cell.Value
+        If Not IsEmpty(cellValue) Then
+            If circleMappings.Exists(Trim(CStr(cellValue))) Then cell.Value = circleMappings.Item(Trim(CStr(cellValue)))
+        End If
+    Next cell
+End Sub
+
+' ------------------------------------------------------------------------------------
+' サブプロシージャ: データをソート
+' ------------------------------------------------------------------------------------
+Private Sub SortData(ByVal ws As Worksheet, ByVal dataRange As Range, ByVal keyColumnIndex As Long)
+    If dataRange Is Nothing Or dataRange.Rows.Count < 2 Then Exit Sub
+    With ws.Sort
+        .SortFields.Clear: .SortFields.Add2 Key:=ws.Cells(1, keyColumnIndex), SortOn:=xlSortOnValues, Order:=xlAscending
+        .SetRange dataRange: .Header = xlYes: .MatchCase = False: .Orientation = xlTopToBottom: .Apply
+    End With
+End Sub
+
+' ------------------------------------------------------------------------------------
+' サブプロシージャ: 重複行を削除
+' ------------------------------------------------------------------------------------
+Private Sub RemoveDuplicatesData(ByVal ws As Worksheet, ByVal dataRange As Range, ByVal columnIndicesString As String)
+    If dataRange Is Nothing Or dataRange.Rows.Count < 2 Then Exit Sub
+    Dim columnIndices() As String, columnIndicesLong() As Long, i As Long, Count As Long
+    columnIndices = Split(columnIndicesString, ",")
+    ReDim columnIndicesLong(0 To UBound(columnIndices)): Count = 0
+    For i = 0 To UBound(columnIndices)
+        If IsNumeric(Trim(columnIndices(i))) Then
+            columnIndicesLong(Count) = CLng(Trim(columnIndices(i))): Count = Count + 1
+        End If
+    Next i
+    If Count > 0 Then
+        ReDim Preserve columnIndicesLong(0 To Count - 1)
+        dataRange.RemoveDuplicates Columns:=columnIndicesLong, Header:=xlYes
+    End If
+End Sub
+
+' ------------------------------------------------------------------------------------
+' サブプロシージャ: オートフィルターを設定
+' ------------------------------------------------------------------------------------
+Private Sub SetAutoFilter(ByVal ws As Worksheet, ByVal dataRange As Range)
+    If ws Is Nothing Or dataRange Is Nothing Then Exit Sub
+    If ws.AutoFilterMode Then ws.AutoFilterMode = False
+    ws.Rows(dataRange.Row).AutoFilter
+End Sub
+
